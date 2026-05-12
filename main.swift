@@ -59,7 +59,7 @@ final class HistoryStore {
     }
 
     func add(text: String) {
-        guard !text.isEmpty else { return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let it = HistoryItem.text(text)
         if let idx = items.firstIndex(where: { $0.isSame(as: it) }) {
             items.remove(at: idx)
@@ -501,6 +501,38 @@ final class HistoryPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+// MARK: - Card-style row view (white fill, gray border, blue border when selected)
+final class CardRowView: NSTableRowView {
+    override var isSelected: Bool {
+        didSet { if oldValue != isSelected { needsDisplay = true } }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        let cardRect = bounds.insetBy(dx: 8, dy: 4)
+        let path = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
+        if isSelected {
+            NSColor.controlAccentColor.withAlphaComponent(0.08).setFill()
+            path.fill()
+            NSColor.controlAccentColor.setStroke()
+            path.lineWidth = 1.5
+        } else {
+            NSColor.controlBackgroundColor.setFill()
+            path.fill()
+            NSColor.separatorColor.setStroke()
+            path.lineWidth = 1
+        }
+        path.stroke()
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        // selection rendered in drawBackground via isSelected; suppress default fill
+    }
+
+    override func drawSeparator(in dirtyRect: NSRect) {
+        // no inter-row separator line
+    }
+}
+
 // MARK: - Table that handles Enter / Escape
 final class KeyTableView: NSTableView {
     var onEnter: (() -> Void)?
@@ -555,10 +587,10 @@ final class HistoryItemCellView: NSView {
         }
 
         labelToThumb = mainLabel.leadingAnchor.constraint(equalTo: thumb.trailingAnchor, constant: 8)
-        labelToSelf = mainLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12)
+        labelToSelf = mainLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20)
 
         NSLayoutConstraint.activate([
-            thumb.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            thumb.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             thumb.centerYAnchor.constraint(equalTo: centerYAnchor),
             thumb.widthAnchor.constraint(equalToConstant: 28),
             thumb.heightAnchor.constraint(equalToConstant: 22),
@@ -566,7 +598,7 @@ final class HistoryItemCellView: NSView {
             mainLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             mainLabel.trailingAnchor.constraint(lessThanOrEqualTo: subLabel.leadingAnchor, constant: -8),
 
-            subLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            subLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
             subLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -610,12 +642,14 @@ final class HistoryItemCellView: NSView {
 final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     var onSelect: ((HistoryItem) -> Void)?
     var onCancel: (() -> Void)?
+    var onClear: (() -> Void)?
     var imageURLProvider: ((HistoryItem) -> URL?)?
 
     let window: HistoryPanel
     private let tableView = KeyTableView()
     private var items: [HistoryItem] = []
     private var ignoreResignOnce = false
+    private var globalMouseMonitor: Any?
 
     override init() {
         window = HistoryPanel(
@@ -640,12 +674,10 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         guard let content = window.contentView else { return }
         content.wantsLayer = true
 
-        let bg = NSVisualEffectView(frame: content.bounds)
+        let bg = NSView(frame: content.bounds)
         bg.autoresizingMask = [.width, .height]
-        bg.material = .menu
-        bg.blendingMode = .behindWindow
-        bg.state = .active
         bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         bg.layer?.cornerRadius = 10
         bg.layer?.masksToBounds = true
         content.addSubview(bg)
@@ -670,6 +702,19 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         hint.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(hint)
 
+        let clearBtn = NSButton()
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        clearBtn.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "清除历史")?
+            .withSymbolConfiguration(cfg)
+        clearBtn.imagePosition = .imageOnly
+        clearBtn.isBordered = false
+        clearBtn.contentTintColor = .systemRed
+        clearBtn.toolTip = "清空所有历史"
+        clearBtn.target = self
+        clearBtn.action = #selector(onClearTapped(_:))
+        clearBtn.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(clearBtn)
+
         let scroll = NSScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.hasVerticalScroller = true
@@ -678,9 +723,9 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         scroll.scrollerStyle = .overlay
 
         tableView.headerView = nil
-        tableView.rowHeight = 34
+        tableView.rowHeight = 42
         tableView.gridStyleMask = []
-        tableView.selectionHighlightStyle = .regular
+        tableView.selectionHighlightStyle = .none
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.backgroundColor = .clear
         tableView.style = .plain
@@ -703,7 +748,12 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
             title.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             title.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
 
-            hint.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            clearBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            clearBtn.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            clearBtn.widthAnchor.constraint(equalToConstant: 20),
+            clearBtn.heightAnchor.constraint(equalToConstant: 20),
+
+            hint.trailingAnchor.constraint(equalTo: clearBtn.leadingAnchor, constant: -10),
             hint.centerYAnchor.constraint(equalTo: title.centerYAnchor),
 
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 6),
@@ -714,6 +764,8 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     func show(items: [HistoryItem], anchorRect: NSRect) {
+        ignoreResignOnce = false
+        installGlobalMouseMonitor()
         self.items = items
         tableView.reloadData()
         if !items.isEmpty {
@@ -738,8 +790,29 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     func hide() {
-        ignoreResignOnce = true
+        removeGlobalMouseMonitor()
+        // 仅当窗口当前还是 key 时，才屏蔽接下来的 resignKey（避免 orderOut 触发的 resign 又调一次 onCancel）；
+        // 如果是从 windowDidResignKey 走过来的，此时窗口已经不是 key，不能再设置 flag，否则下次开面板会被残留 flag 吃掉首次 dismiss。
+        if window.isKeyWindow {
+            ignoreResignOnce = true
+        }
         window.orderOut(nil)
+    }
+
+    private func installGlobalMouseMonitor() {
+        guard globalMouseMonitor == nil else { return }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.onCancel?()
+        }
+    }
+
+    private func removeGlobalMouseMonitor() {
+        if let m = globalMouseMonitor {
+            NSEvent.removeMonitor(m)
+            globalMouseMonitor = nil
+        }
     }
 
     private func pickSelected() {
@@ -754,6 +827,33 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         onSelect?(items[row])
     }
 
+    @objc private func onClearTapped(_ sender: NSButton) {
+        guard !items.isEmpty else { return }
+        ignoreResignOnce = true   // sheet 会让 panel 短暂失去 key，不要触发 dismiss
+        let alert = NSAlert()
+        alert.messageText = "清空剪贴板历史？"
+        alert.informativeText = "所有文本和图片记录将被永久删除，不可恢复。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "清空")
+        alert.addButton(withTitle: "取消")
+        if let btn = alert.buttons.first {
+            btn.hasDestructiveAction = true
+        }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            if response == .alertFirstButtonReturn {
+                self.onClear?()
+                self.reload(items: [])
+            }
+            self.window.makeFirstResponder(self.tableView)
+        }
+    }
+
+    func reload(items: [HistoryItem]) {
+        self.items = items
+        tableView.reloadData()
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         if ignoreResignOnce {
             ignoreResignOnce = false
@@ -763,6 +863,16 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let id = NSUserInterfaceItemIdentifier("rowCard")
+        if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? CardRowView {
+            return reused
+        }
+        let v = CardRowView()
+        v.identifier = id
+        return v
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("cell")
@@ -805,6 +915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController.imageURLProvider = { [weak self] item in self?.store.imageURL(for: item) }
         windowController.onSelect = { [weak self] item in self?.pick(item) }
         windowController.onCancel = { [weak self] in self?.dismiss() }
+        windowController.onClear = { [weak self] in self?.store.clear() }
 
         SettingsWindowController.shared.onHotKeyChange = { [weak self] kc, mods in
             guard let self else { return }
