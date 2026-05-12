@@ -3,6 +3,12 @@ import Carbon
 import Carbon.HIToolbox
 import CryptoKit
 
+// MARK: - Debug log
+// 调试时把下面那行 `_ = msg()` 换成 `NSLog("[CLIP] %@", msg())` 即可打开日志。
+fileprivate func logd(_ msg: @autoclosure () -> String) {
+    _ = msg
+}
+
 // MARK: - Config
 let HISTORY_LIMIT = 100
 let CLIPBOARD_POLL_INTERVAL: TimeInterval = 0.5
@@ -501,6 +507,19 @@ final class HistoryPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+// MARK: - mouseDown 转发：让 NSControl 子类（label / image view）不再静默吞掉点击
+final class PassthroughTextField: NSTextField {
+    override func mouseDown(with event: NSEvent) {
+        nextResponder?.mouseDown(with: event)
+    }
+}
+
+final class PassthroughImageView: NSImageView {
+    override func mouseDown(with event: NSEvent) {
+        nextResponder?.mouseDown(with: event)
+    }
+}
+
 // MARK: - Card-style row view (white fill, gray border, blue border when selected)
 final class CardRowView: NSTableRowView {
     override var isSelected: Bool {
@@ -508,7 +527,7 @@ final class CardRowView: NSTableRowView {
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
-        let cardRect = bounds.insetBy(dx: 8, dy: 4)
+        let cardRect = bounds.insetBy(dx: 8, dy: 3)
         let path = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
         if isSelected {
             NSColor.controlAccentColor.withAlphaComponent(0.08).setFill()
@@ -531,6 +550,15 @@ final class CardRowView: NSTableRowView {
     override func drawSeparator(in dirtyRect: NSRect) {
         // no inter-row separator line
     }
+
+    // 让整个 row 对 hit-test 透明，clicks 透传到 NSTableView 的 mouseDown（我们的自定义实现）。
+    // 否则 cell 里的 NSTextField/NSImageView 会吞掉 mouseDown，导致"点了没反应"。
+    override func hitTest(_ point: NSPoint) -> NSView? { return nil }
+
+    // 兜底：若 hit-test 仍把事件派到 row（例如 NSTableView 内部派发），转发到 table。
+    override func mouseDown(with event: NSEvent) {
+        nextResponder?.mouseDown(with: event)
+    }
 }
 
 // MARK: - Table that handles Enter / Escape
@@ -552,9 +580,9 @@ final class KeyTableView: NSTableView {
 
 // MARK: - Cell View
 final class HistoryItemCellView: NSView {
-    private let thumb = NSImageView()
-    private let mainLabel = NSTextField(labelWithString: "")
-    private let subLabel = NSTextField(labelWithString: "")
+    private let thumb = PassthroughImageView()
+    private let mainLabel = PassthroughTextField(labelWithString: "")
+    private let subLabel = PassthroughTextField(labelWithString: "")
     private var labelToThumb: NSLayoutConstraint!
     private var labelToSelf: NSLayoutConstraint!
 
@@ -604,6 +632,14 @@ final class HistoryItemCellView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    // 与 CardRowView 配套：透传 hit-test，确保 NSTextField/NSImageView 不会吞 mouseDown。
+    override func hitTest(_ point: NSPoint) -> NSView? { return nil }
+
+    // 兜底：若仍被派发到 cell，转发到 row（再转发到 table）。
+    override func mouseDown(with event: NSEvent) {
+        nextResponder?.mouseDown(with: event)
+    }
+
     func configure(item: HistoryItem, imageURL: URL?) {
         switch item.kind {
         case .text:
@@ -650,6 +686,10 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     private var items: [HistoryItem] = []
     private var ignoreResignOnce = false
     private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
+    private var pendingPick: DispatchWorkItem?
+    private let pickFlashDelay: TimeInterval = 0.08
+    private var lastLocalLeftDownAt: TimeInterval = 0
 
     override init() {
         window = HistoryPanel(
@@ -723,14 +763,12 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         scroll.scrollerStyle = .overlay
 
         tableView.headerView = nil
-        tableView.rowHeight = 42
+        tableView.rowHeight = 50
         tableView.gridStyleMask = []
         tableView.selectionHighlightStyle = .none
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.backgroundColor = .clear
         tableView.style = .plain
-        tableView.target = self
-        tableView.action = #selector(onClick(_:))
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("c"))
         col.width = 400
@@ -766,6 +804,7 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     func show(items: [HistoryItem], anchorRect: NSRect) {
         ignoreResignOnce = false
         installGlobalMouseMonitor()
+        installLocalMouseMonitor()
         self.items = items
         tableView.reloadData()
         if !items.isEmpty {
@@ -790,7 +829,10 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     func hide() {
+        logd("hide() called")
+        cancelPendingPick()
         removeGlobalMouseMonitor()
+        removeLocalMouseMonitor()
         // 仅当窗口当前还是 key 时，才屏蔽接下来的 resignKey（避免 orderOut 触发的 resign 又调一次 onCancel）；
         // 如果是从 windowDidResignKey 走过来的，此时窗口已经不是 key，不能再设置 flag，否则下次开面板会被残留 flag 吃掉首次 dismiss。
         if window.isKeyWindow {
@@ -803,8 +845,18 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         guard globalMouseMonitor == nil else { return }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            self?.onCancel?()
+        ) { [weak self] event in
+            guard let self else { return }
+            // macOS 偶发会把"在我们 panel 内的点击"也派一份给全局 monitor（typeRaw=1，
+            // 大概是 NSPanel + floating level + 本地 monitor 消费事件的组合 + 触控板/鼠标硬件抖动
+            // 导致），如果不屏蔽这一份，会立即触发 dismiss → 把刚调度好的 pick 取消掉。
+            let sinceLocal = ProcessInfo.processInfo.systemUptime - self.lastLocalLeftDownAt
+            if sinceLocal < 0.3 {
+                logd("globalMonitor SUPPRESSED (\(String(format: "%.3f", sinceLocal))s after local click)")
+                return
+            }
+            logd("globalMonitor fired (click in OTHER app): \(event.type.rawValue)")
+            self.onCancel?()
         }
     }
 
@@ -815,14 +867,80 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
-    private func pickSelected() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < items.count else { return }
-        onSelect?(items[row])
+    // 应用级本地拦截：每次 mouseDown 进入派发链之前先到这里，命中 row 就立即选中 +
+    // 延迟 100ms 触发 pick，并 return nil 把事件吃掉。这样不管 hitTest 把事件
+    // 派到哪个 view、不管 NSTableView/NSControl/cell subview 的 mouseDown 怎么实现，
+    // 都不会再被任何环节"吃掉"，根本不依赖 view 层的事件链。
+    private func installLocalMouseMonitor() {
+        guard localMouseMonitor == nil else { return }
+        logd("installLocalMouseMonitor")
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            let same = event.window === self.window
+            if same {
+                // 记下本地刚处理过一次点击的时间，用于压制 globalMonitor 对同一个点击的"误报"
+                self.lastLocalLeftDownAt = ProcessInfo.processInfo.systemUptime
+            }
+            logd("localMonitor fired: same=\(same) loc=\(event.locationInWindow)")
+            guard same else { return event }
+            return self.interceptLocalMouseDown(event)
+        }
     }
 
-    @objc private func onClick(_ sender: Any) {
-        let row = tableView.clickedRow
+    private func removeLocalMouseMonitor() {
+        if let m = localMouseMonitor {
+            NSEvent.removeMonitor(m)
+            localMouseMonitor = nil
+        }
+    }
+
+    private func interceptLocalMouseDown(_ event: NSEvent) -> NSEvent? {
+        let pointInWindow = event.locationInWindow
+        guard let scroll = tableView.enclosingScrollView else {
+            logd("intercept: no enclosingScrollView -> pass")
+            return event
+        }
+        let scrollFrameInWindow = scroll.convert(scroll.bounds, to: nil)
+        let inScroll = scrollFrameInWindow.contains(pointInWindow)
+        logd("intercept: pointInWindow=\(pointInWindow) scrollFrameInWindow=\(scrollFrameInWindow) inScroll=\(inScroll)")
+        guard inScroll else { return event }
+
+        let pointInTable = tableView.convert(pointInWindow, from: nil)
+        let row = tableView.row(at: pointInTable)
+        logd("intercept: pointInTable=\(pointInTable) row=\(row) items.count=\(items.count)")
+        guard row >= 0, row < items.count else {
+            logd("intercept: row invalid -> pass")
+            return event
+        }
+
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        logd("intercept: SELECTED row=\(row)")
+
+        cancelPendingPick()
+        let item = items[row]
+        let preview = (item.text ?? "<image>").prefix(40)
+        logd("intercept: scheduling pick row=\(row) preview=\(preview)")
+        let task = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingPick = nil
+            logd("pendingPick: firing onSelect for preview=\(preview)")
+            self.onSelect?(item)
+        }
+        pendingPick = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + pickFlashDelay, execute: task)
+        return nil
+    }
+
+    private func cancelPendingPick() {
+        if pendingPick != nil {
+            logd("cancelPendingPick (had a pending task)")
+        }
+        pendingPick?.cancel()
+        pendingPick = nil
+    }
+
+    private func pickSelected() {
+        let row = tableView.selectedRow
         guard row >= 0, row < items.count else { return }
         onSelect?(items[row])
     }
@@ -855,6 +973,7 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        logd("windowDidResignKey fired (ignoreResignOnce=\(ignoreResignOnce))")
         if ignoreResignOnce {
             ignoreResignOnce = false
             return
@@ -993,6 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func dismiss() {
+        logd("AppDelegate.dismiss called")
         let target = previousApp
         previousApp = nil
         windowController.hide()
@@ -1000,11 +1120,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func pick(_ item: HistoryItem) {
+        let preview = (item.text ?? "<image>").prefix(40)
+        logd("AppDelegate.pick called: kind=\(item.kind) preview=\(preview)")
         let pb = NSPasteboard.general
         pb.clearContents()
         switch item.kind {
         case .text:
-            if let s = item.text { pb.setString(s, forType: .string) }
+            if let s = item.text {
+                let ok = pb.setString(s, forType: .string)
+                logd("AppDelegate.pick: setString -> \(ok)")
+            }
         case .image:
             if let url = store.imageURL(for: item),
                let data = try? Data(contentsOf: url) {
