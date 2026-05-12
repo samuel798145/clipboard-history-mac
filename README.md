@@ -26,20 +26,31 @@ xcode-select --install   # 若未装
 
 ## 安装
 
+### 方式一：下载 DMG 安装包（推荐）
+
+1. 去 [Releases](https://github.com/samuel798145/clipboard-history-mac/releases) 页面下载最新的 `ClipboardHistory.dmg`
+2. 双击挂载，把 `ClipboardHistory.app` 拖到 `Applications` 文件夹
+3. 首次启动：在 Finder 里 **右键 → 打开**（不是双击）→ 弹框点 "打开"
+   - 因为 app 未经 Apple 公证（个人开发者无 99 美元/年的开发者账号），直接双击会被 Gatekeeper 拦截
+   - 走过一次"右键打开"后，之后双击/Spotlight 调用都正常
+4. 菜单栏右上角出现 📋 图标即说明已运行
+
+### 方式二：自己编译
+
 ```bash
 git clone https://github.com/samuel798145/clipboard-history-mac.git
 cd clipboard-history-mac
-./build.sh                # 编译并产出 build/ClipboardHistory.app
+./build.sh                # 产出 build/ClipboardHistory.app + build/ClipboardHistory.dmg
 open build/ClipboardHistory.app
 ```
 
-或者一步到位的开发循环：
+或者开发循环：
 
 ```bash
 ./run.sh   # 杀掉旧进程 → 重新编译 → 启动
 ```
 
-启动后菜单栏右上角会出现一个剪贴板图标 📋。
+需要 Xcode Command Line Tools（`xcode-select --install`）。
 
 ### 开机自启
 
@@ -119,49 +130,16 @@ defaults delete com.local.clipboardhistory 2>/dev/null
 
 ## CI / 发布
 
-- 每次 push 到 `main` 或开 PR，GitHub Actions 会在 `macos-latest` 上跑 [.github/workflows/ci.yml](.github/workflows/ci.yml)，编译并上传 `ClipboardHistory.app.zip` 到 workflow artifacts（保留 30 天）
+- Push 到 `main` / 开 PR：GitHub Actions 自动跑 [.github/workflows/ci.yml](.github/workflows/ci.yml)，在 `macos-latest` 上编译，把 `.app.zip` + `.dmg` 上传到 workflow artifacts（保留 30 天）
 - 打 tag 自动发 Release：
 
   ```bash
   git tag v1.0.0 && git push origin v1.0.0
   ```
 
-  Release 页会自动带上 `ClipboardHistory.app.zip` 和 `.sha256`，并用 commit 历史生成 release notes。
+  Release 页会自动挂上 `ClipboardHistory.dmg`、`ClipboardHistory.app.zip` 和对应的 `.sha256` 校验，用 commit 历史生成 release notes。
 
-### Secrets
-
-| 用途 | 需要什么 | 怎么配 |
-|---|---|---|
-| **本仓库构建/发 Release** | 无需任何配置，`GITHUB_TOKEN` 自动注入且权限足够 | — |
-| **跨仓库操作**（如发布到自己的 Homebrew tap、触发别的 repo 的 workflow） | Fine-grained PAT，存到本仓库 secret `CI_PAT` | 见下 |
-
-#### 何时需要 PAT
-
-- 要把构建结果同步推到自己的 `homebrew-tap` 仓库
-- CI 里要用机器人账号发 PR / 评论 / 跨仓库触发 dispatch
-- 私有仓库依赖另一私有仓库的 actions
-- 简单说：**workflow 要操作"本仓库以外"的东西**，就得 PAT
-
-#### 创建 PAT（推荐 fine-grained，可细粒度限定）
-
-1. 打开 https://github.com/settings/personal-access-tokens/new
-2. **Token name**：`clipboard-history-mac CI`
-3. **Expiration**：90 天（到期续就行；别选 No expiration）
-4. **Repository access** → `Only select repositories` → 勾要操作的仓库（如未来的 tap）
-5. **Repository permissions** 按需勾，最小够用即可：
-   - `Contents: Read and Write` — 提交/打 tag
-   - `Pull requests: Read and Write` — 发 PR
-   - `Actions: Read and Write` — 触发 workflow_dispatch
-6. **Generate token** → 复制以 `github_pat_` 开头那串（只显示这一次）
-
-#### 把 PAT 存到本仓库的 secret
-
-```bash
-gh secret set CI_PAT -R samuel798145/clipboard-history-mac
-# 粘贴刚才的 token，回车
-```
-
-之后 workflow 里就能用 `${{ secrets.CI_PAT }}` 取到。`ci.yml` 末尾已经留了一段 Homebrew tap bump 的示例注释，需要时去掉注释改两行即可。
+不需要任何 secret —— `GITHUB_TOKEN` 自动注入且对本仓库具备 `contents: write` 权限，构建和发 Release 都够用。
 
 ## License
 
